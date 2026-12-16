@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import json
 import os
+import subprocess
+import tempfile
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -10,17 +13,39 @@ from airflow.operators.python import PythonOperator
 
 
 def train_model() -> dict[str, str]:
-    from mlops_demo.pipeline import load_dataset, save_model, train_and_evaluate
-
     root = Path(__file__).resolve().parents[1]
-    data_path = os.environ.get("ML_DATA_PATH", str(root / "data/raw/train.csv"))
-    output_dir = os.environ.get("ML_ARTIFACT_DIR", str(root / "artifacts"))
-    minimum_auc = float(os.environ.get("ML_MIN_ROC_AUC", "0.60"))
-    data = load_dataset(data_path)
-    model, metrics = train_and_evaluate(data)
-    if metrics["roc_auc"] < minimum_auc:
-        raise ValueError(f"ROC AUC {metrics['roc_auc']:.3f} is below required {minimum_auc:.3f}")
-    return save_model(model, metrics, output_dir)
+    data_path = Path(os.environ.get("ML_DATA_PATH", root / "data/raw/train.csv")).resolve()
+    if not data_path.is_file():
+        raise FileNotFoundError(data_path)
+    output = Path(os.environ.get("ML_ARTIFACT_DIR", root / "artifacts")).resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    run_dir = Path(tempfile.mkdtemp(prefix="retrain-", dir=output))
+    subprocess.run(
+        [
+            "docker", "run", "--rm",
+            "--platform", os.environ.get("ML_IMAGE_PLATFORM", "linux/amd64"),
+            "--user", f"{os.getuid()}:{os.getgid()}",
+            "--mount", f"type=bind,source={data_path},target=/input/train.csv,readonly",
+            "--mount", f"type=bind,source={run_dir},target=/output",
+            os.environ["ML_API_BASE_IMAGE"],
+            "python", "/app/retrain.py", "--data", "/input/train.csv",
+            "--output-dir", "/output",
+            "--min-roc-auc", os.environ.get("ML_MIN_ROC_AUC", "0.60"),
+        ],
+        check=True,
+    )
+    manifest = next(run_dir.glob("metrics-*.json"))
+    model = run_dir / json.loads(manifest.read_text())["model"]
+    return {"model": str(model), "metrics": str(manifest)}
+
+
+def promote_model(artifacts: dict[str, str]) -> None:
+    root = Path(__file__).resolve().parents[1]
+    subprocess.run(
+        ["bash", "scripts/promote_model.sh", artifacts["model"], artifacts["metrics"]],
+        cwd=root,
+        check=True,
+    )
 
 
 with DAG(
@@ -32,6 +57,7 @@ with DAG(
     schedule=timedelta(days=7),
     default_args={"retries": 2, "retry_delay": timedelta(minutes=5)},
     catchup=False,
+    max_active_runs=1,
     tags=["mlops", "retraining"],
 ) as dag:
     drift = BashOperator(
@@ -42,4 +68,10 @@ with DAG(
         append_env=True,
     )
     retrain = PythonOperator(task_id="retrain_and_validate", python_callable=train_model)
-    drift >> retrain
+    promote = PythonOperator(
+        task_id="promote_model",
+        python_callable=promote_model,
+        op_kwargs={"artifacts": retrain.output},
+        retries=0,
+    )
+    drift >> retrain >> promote

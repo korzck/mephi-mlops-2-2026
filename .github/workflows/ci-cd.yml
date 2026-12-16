@@ -26,7 +26,7 @@ jobs:
           python -m pip install -r requirements.txt
           python -m pip install -e .
       - name: Lint
-        run: ruff check src scripts dags
+        run: ruff check src scripts dags deployment/docker
       - name: Unit tests
         run: python -m unittest discover -s tests -v
       - name: Generate smoke data
@@ -62,6 +62,9 @@ jobs:
       - run: terraform -chdir=terraform fmt -check
       - run: terraform -chdir=terraform init -backend=false -input=false
       - run: terraform -chdir=terraform validate
+      - run: terraform -chdir=terraform/cloud fmt -check
+      - run: terraform -chdir=terraform/cloud init -backend=false -input=false
+      - run: terraform -chdir=terraform/cloud validate
 
   image:
     runs-on: ubuntu-latest
@@ -99,6 +102,7 @@ jobs:
             exit 1
           fi
           curl --fail --show-error --max-time 10 -H 'Content-Type: application/json' --data '{"age":42,"income":40000,"tenure_months":24,"plan":"plus","region":"west"}' http://127.0.0.1:8000/predict
+          curl --fail --silent --show-error --max-time 10 http://127.0.0.1:8000/metrics | awk '/^mlops_http_requests_total.*route="\/predict"/ {found=1} END {exit !found}'
       - name: Publish image
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         env:
@@ -112,19 +116,28 @@ jobs:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.DEPLOY_KUBERNETES == 'true'
     runs-on: ubuntu-latest
     needs: image
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v4
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_ACCOUNT }}
+      - uses: google-github-actions/get-gke-credentials@v2
+        with:
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+          cluster_name: ${{ vars.GKE_CLUSTER }}
+          location: ${{ vars.GKE_REGION }}
       - name: Deploy and wait for rollout
         env:
-          KUBECONFIG_DATA: ${{ secrets.KUBECONFIG }}
           IMAGE: ${{ needs.image.outputs.image }}
         run: |
-          export KUBECONFIG="$(mktemp)"
-          trap 'rm -f "$KUBECONFIG"' EXIT
-          chmod 600 "$KUBECONFIG"
-          test -n "$KUBECONFIG_DATA"
-          printf '%s' "$KUBECONFIG_DATA" > "$KUBECONFIG"
           kubectl set image --local -f deployment/kubernetes/deployment.yaml api="$IMAGE" -o yaml \
             | kubectl -n mlops apply -f -
           kubectl -n mlops apply -f deployment/kubernetes/service.yaml
-          kubectl -n mlops rollout status deployment/credit-scoring-api --timeout=180s
+          kubectl -n mlops rollout status deployment/credit-scoring-api --timeout=300s
+          bash scripts/check_api.sh
+      - name: Deploy monitoring
+        run: bash scripts/deploy_monitoring.sh
