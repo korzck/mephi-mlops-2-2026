@@ -1,0 +1,10 @@
+*
+!pyproject.toml
+!src/
+!src/**
+!scripts/
+!scripts/generate_data.py
+!scripts/retrain.py
+!deployment/
+!deployment/docker/
+!deployment/docker/serve.py

@@ -37,3 +37,10 @@ airflow.cfg
 .idea/
 .vscode/
 *.swp
+
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfvars
+*.tfvars.json
