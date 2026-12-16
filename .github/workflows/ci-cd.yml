@@ -83,8 +83,20 @@ jobs:
           docker build -f deployment/docker/Dockerfile -t "$IMAGE" .
           docker run -d --name mlops -p 127.0.0.1:8000:8000 "$IMAGE"
           trap 'docker logs mlops; docker rm -f mlops' EXIT
-          curl --fail --retry 20 --retry-connrefused http://127.0.0.1:8000/health
-          curl --fail -H 'Content-Type: application/json' --data '{"age":42,"income":40000,"tenure_months":24,"plan":"plus","region":"west"}' http://127.0.0.1:8000/predict
+          ready=false
+          for attempt in {1..30}; do
+            if curl --fail --silent --max-time 2 http://127.0.0.1:8000/health; then
+              ready=true
+              break
+            fi
+            test "$(docker inspect -f '{{.State.Running}}' mlops)" = true
+            sleep 1
+          done
+          if [ "$ready" != true ]; then
+            echo "API did not become ready" >&2
+            exit 1
+          fi
+          curl --fail --show-error --max-time 10 -H 'Content-Type: application/json' --data '{"age":42,"income":40000,"tenure_months":24,"plan":"plus","region":"west"}' http://127.0.0.1:8000/predict
       - name: Publish image
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         env:
