@@ -1,0 +1,55 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  quality-and-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install project
+        run: |
+          python -m pip install -r requirements.txt
+          python -m pip install -e .
+      - name: Lint
+        run: ruff check src scripts dags
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v
+      - name: Generate smoke data
+        run: python scripts/generate_data.py
+      - name: Train and save model
+        run: python scripts/retrain.py --data data/raw/train.csv --output-dir artifacts
+      - name: Generate Evidently drift report
+        run: python scripts/check_drift.py --reference data/raw/reference.csv --current data/raw/current.csv --output reports/drift.html
+      - name: Validate artifacts
+        run: |
+          test -n "$(find artifacts -name 'model-*.joblib' -print -quit)"
+          test -n "$(find artifacts -name 'metrics-*.json' -print -quit)"
+          test -s reports/drift.html
+      - name: Build package
+        run: python -m pip wheel --no-deps --wheel-dir dist .
+      - name: Upload results
+        uses: actions/upload-artifact@v4
+        with:
+          name: mlops-results
+          if-no-files-found: error
+          path: |
+            reports/drift.html
+            data/raw/train.csv
+            data/raw/reference.csv
+            data/raw/current.csv
+            artifacts/metrics-*.json
